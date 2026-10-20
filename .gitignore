@@ -1,0 +1,6 @@
+# Сборочные артефакты
+.build/
+Espresso.app/
+
+# macOS
+.DS_Store
