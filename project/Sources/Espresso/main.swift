@@ -189,8 +189,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.autosaveName = "EspressoItem"
         statusItem.menu = makeMenu()
 
-        registerWakeNotification()
+        registerSleepWakeNotifications()
         startBatteryMonitoring()
+        ActivityLog.shared.start()
         adoptPersistedState()
 
         updateUI()
@@ -267,6 +268,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         displayLidMenuItem.action = #selector(toggleDisplayLidSetting(_:))
         displayLidMenuItem.target = self
         menu.addItem(displayLidMenuItem)
+        menu.addItem(.separator())
+
+        let chartItem = NSMenuItem(title: "График активности…", action: #selector(openChart(_:)), keyEquivalent: "")
+        chartItem.target = self
+        menu.addItem(chartItem)
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "Выход", action: #selector(quit(_:)), keyEquivalent: "q")
@@ -390,6 +396,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshMenuStates()
     }
 
+    @objc private func openChart(_ sender: Any?) {
+        ChartWindowController.shared.open()
+    }
+
     @objc private func quit(_ sender: Any?) {
         NSApp.terminate(self)
     }
@@ -450,6 +460,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.pmsetProtected = ok
             self.busy = false
             self.updateUI()
+            ActivityLog.shared.recordState(protected: true)
         }
     }
 
@@ -465,6 +476,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastAutoOff = autoOff
             notice = nil
             NSSound.beep()
+            ActivityLog.shared.recordAutoOff(reason: {
+                if case .timerExpired = autoOff { return "timer" }
+                return "battery"
+            }())
         } else {
             lastAutoOff = nil
         }
@@ -480,6 +495,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             self.busy = false
             self.updateUI()
+            ActivityLog.shared.recordState(protected: false)
         }
     }
 
@@ -566,7 +582,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func tickWhileActive(clamshellClosed: Bool?) {
         guard case .whileActive(let minutes) = mode else { return }
-        let idle = Self.userIdleSeconds()
+        let idle = IOKitReader.userIdleSeconds()
 
         if sleepAllowedInActiveMode {
             // Пользователь вернулся без цикла сна/пробуждения —
@@ -612,6 +628,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             self.transitioning = false
             self.updateUI()
+            ActivityLog.shared.recordState(protected: false)
         }
         NSLog("Espresso: «пока активен» — сон разрешён после бездействия")
     }
@@ -640,11 +657,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.pmsetProtected = ok
             self.transitioning = false
             self.updateUI()
+            ActivityLog.shared.recordState(protected: true)
         }
         NSLog("Espresso: «пока активен» — защита восстановлена после пробуждения")
     }
 
-    private func registerWakeNotification() {
+    private func registerSleepWakeNotifications() {
         let center = NSWorkspace.shared.notificationCenter
         workspaceObservers.append(center.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -653,9 +671,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ) { [weak self] _ in
             self?.handleWake()
         })
+        workspaceObservers.append(center.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            ActivityLog.shared.recordSystemSleep()
+        })
     }
 
     private func handleWake() {
+        ActivityLog.shared.recordSystemWake()
         refreshBatteryState()
         updateStateText()
         if case .whileActive = mode, sleepAllowedInActiveMode {
@@ -855,7 +881,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let clamshellClosed = Self.clamshellClosedNow()
+        let clamshellClosed = IOKitReader.clamshellClosedNow()
         tickWhileActive(clamshellClosed: clamshellClosed)
         tickClamshellEvents(closed: clamshellClosed)
 
@@ -895,7 +921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func tickIdleDisplay() {
-        let idle = Self.userIdleSeconds()
+        let idle = IOKitReader.userIdleSeconds()
 
         if forcedDisplaySleep {
             if idle < 60 {
@@ -966,91 +992,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 guard let self, did else { return }
                 self.forcedDisplaySleep = true
+                ActivityLog.shared.recordDisplaySleep()
                 NSLog("Espresso: дисплей усыплён — %@", reason)
             }
         }
-    }
-
-    /// Поиск свойства в IOService-плоскости реестра от корня.
-    private static func registryProperty(_ key: String) -> Any? {
-        let root = IORegistryGetRootEntry(0)
-        guard root != IO_OBJECT_NULL else { return nil }
-        defer { IOObjectRelease(root) }
-        return IORegistryEntrySearchCFProperty(
-            root,
-            kIOServicePlane,
-            key as CFString,
-            kCFAllocatorDefault,
-            IOOptionBits(kIORegistryIterateRecursively)
-        )
-    }
-
-    /// `AppleClamshellState` из IORegistry. Yes = крышка закрыта.
-    /// Значение может быть «залипшим» до первого реального события, поэтому
-    /// на него реагируем только по переходу (см. tickClamshellEvents).
-    private static func clamshellClosedNow() -> Bool? {
-        let entry = cachedService("IOPMrootDomain", cached: &pmRootDomainEntry)
-        if let value = directProperty("AppleClamshellState", on: entry) {
-            return boolFromRegistry(value)
-        }
-        guard let value = registryProperty("AppleClamshellState") else { return nil }
-        return boolFromRegistry(value)
-    }
-
-    private static func boolFromRegistry(_ value: Any) -> Bool {
-        if let bool = value as? Bool { return bool }
-        if let number = value as? NSNumber { return number.boolValue }
-        return false
-    }
-
-    private static func userIdleSeconds() -> CFTimeInterval {
-        // Kernel HID idle — как у powerd. CGEventSource.secondsSinceLastEventType
-        // непригоден: sentinel kCGAnyInputEventType на новых macOS возвращает ~0,
-        // а конкретные типы событий заспамлены синтетикой приложений.
-        guard let nanoseconds = hidIdleTimeNanoseconds() else { return 0 }
-        return Double(nanoseconds) / 1_000_000_000
-    }
-
-    // MARK: - IORegistry: быстрые чтения через кэш сервисов
-
-    /// HIDIdleTime лежит на IOHIDSystem, AppleClamshellState — на IOPMrootDomain.
-    /// Обе записи кэшируются: прямое чтение свойства занимает микросекунды,
-    /// тогда как рекурсивный поиск от корня — миллисекунды (он и съедал ~1.4% CPU
-    /// при опросе каждые 2 секунды).
-    private static var hidSystemEntry: io_registry_entry_t = IO_OBJECT_NULL
-    private static var pmRootDomainEntry: io_registry_entry_t = IO_OBJECT_NULL
-
-    private static func cachedService(_ className: String, cached: inout io_registry_entry_t) -> io_registry_entry_t {
-        if cached == IO_OBJECT_NULL, let matching = IOServiceMatching(className) {
-            let service = IOServiceGetMatchingService(0, matching)
-            if service != IO_OBJECT_NULL {
-                cached = service
-            }
-        }
-        return cached
-    }
-
-    private static func directProperty(_ key: String, on entry: io_registry_entry_t) -> Any? {
-        guard entry != IO_OBJECT_NULL else { return nil }
-        // IORegistryEntryCreateCFProperty в Swift возвращает Unmanaged<AnyObject>?
-        // (Create-rule: объект принадлежит нам) — забираем владение.
-        guard let unmanaged = IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0) else {
-            return nil
-        }
-        return unmanaged.takeRetainedValue()
-    }
-
-    /// `HIDIdleTime` (наноcекунды с последнего аппаратного события ввода) из IORegistry.
-    private static func hidIdleTimeNanoseconds() -> UInt64? {
-        let entry = cachedService("IOHIDSystem", cached: &hidSystemEntry)
-        if let value = directProperty("HIDIdleTime", on: entry) as? NSNumber {
-            return value.uint64Value
-        }
-        // Редкий fallback: прямой сервис не найден — ищем обходом от корня.
-        if let value = registryProperty("HIDIdleTime") as? NSNumber {
-            return value.uint64Value
-        }
-        return nil
     }
 
     private static func displaySleepNow() -> Bool {
@@ -1292,7 +1237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     parts.append("пока активен · сон разрешён (возобновлю после пробуждения)")
                 } else {
                     let threshold = effectiveIdleThreshold(baseMinutes: minutes, clamshellClosed: lastClamshellClosed)
-                    let remain = threshold.seconds - Self.userIdleSeconds()
+                    let remain = threshold.seconds - IOKitReader.userIdleSeconds()
                     let lidNote = threshold.lidOverride ? " (крышка закрыта)" : ""
                     parts.append("пока активен · сон через \(remainingString(from: remain)) простоя\(lidNote)")
                 }
