@@ -1,11 +1,12 @@
 #!/bin/bash
 # Сборка дистрибутива для отправки: zip с Espresso.app + README.
-# Результат: dist/Espresso-<версия>.zip
+# Результат: dist/Espresso-<версия>.zip в корне репозитория.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+# Скрипт лежит в <repo>/project/scripts/ — переходим в корень репозитория.
+cd "$(dirname "$0")/../.."
 
 echo "=== Сборка релиза ==="
-./scripts/make-app.sh
+project/scripts/make-app.sh
 
 APP="project/Espresso.app"
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
