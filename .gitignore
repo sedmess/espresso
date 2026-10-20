@@ -1,6 +1,7 @@
 # Сборочные артефакты
 .build/
 Espresso.app/
+dist/
 
 # macOS
 .DS_Store
