@@ -103,6 +103,16 @@ cd project
 
 > Готовые бинарники в этом архиве собраны под Apple Silicon (arm64). На Intel Mac пересоберите из исходников командой выше.
 
+## CI/CD: релизы по кнопке
+
+`.gitlab-ci.yml` содержит джобу `publish-release` — запускается вручную кнопкой ▶ в списке пайплайнов GitLab. Она собирает дистрибутив (`project/scripts/make-distrib.sh`) и выкладывает zip в **Package Registry** (generic packages): *Deploy → Package Registry → `espresso`*, путь `espresso/<версия>/Espresso-<версия>.zip`. Версия берётся из `CFBundleShortVersionString` в `project/scripts/make-app.sh`.
+
+Для запуска нужен macOS-раннер с тегом `macos` (Xcode Command Line Tools):
+
+```bash
+gitlab-runner register --url https://gitlab.com --token <TOKEN> --executor shell --tag-list macos
+```
+
 ## Удаление
 
 1. Выключите режим без сна и закройте приложение.
