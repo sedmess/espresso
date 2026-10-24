@@ -1,11 +1,18 @@
-# Ручная сборка релиза («по кнопке») и публикация в GitLab Package Registry.
+# Две ручные сборки релиза («по кнопке») с публикацией в GitLab Package Registry:
 #
-# Требуется macOS-раннер с тегом `macos` (swift 5.9+, Xcode CLT: codesign, ditto):
-#   gitlab-runner register --url https://gitlab.com --token <TOKEN> \
-#     --executor shell --tag-list macos
+# 1. publish-release       — на macOS-раннере с тегом `macos`
+#                            (swift 5.9+, Xcode CLT: codesign, ditto).
+# 2. publish-release-linux — на обычном Linux-раннере (docker): кросс-компиляция
+#                            через Swift SDK bundle с macOS SDK. Разовая
+#                            подготовка бандла — см. README «Кросс-компиляция».
 #
-# Версия берётся из CFBundleShortVersionString (project/scripts/make-app.sh),
-# артефакт: Packages & Registries → Package Registry → espresso/<версия>.
+# Версия берётся из project/Info.plist (CFBundleShortVersionString).
+# Версии SWIFT_IMAGE и SWIFT_SDK_VERSION должны совпадать с версией Swift,
+# которой собран загруженный SDK bundle.
+
+variables:
+  SWIFT_IMAGE: "swift:6.0"
+  SWIFT_SDK_VERSION: "6.0"
 
 stages:
   - release
@@ -26,6 +33,36 @@ publish-release:
   script:
     - project/scripts/make-distrib.sh
     - VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' project/Espresso.app/Contents/Info.plist)"
+    - echo "Версия: ${VERSION}"
+    - 'curl --silent --show-error --fail
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}"
+        --upload-file "dist/Espresso-${VERSION}.zip"
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/espresso/${VERSION}/Espresso-${VERSION}.zip"'
+    - echo "Опубликовано: ${CI_PROJECT_URL}/-/packages — espresso ${VERSION}"
+
+publish-release-linux:
+  stage: release
+  image: $SWIFT_IMAGE
+  rules:
+    - when: manual
+      allow_failure: true
+  resource_group: release
+  artifacts:
+    paths:
+      - dist/*.zip
+    expire_in: 1 week
+  script:
+    - export DEBIAN_FRONTEND=noninteractive
+    - apt-get update -qq >/dev/null
+    - apt-get install -y -qq --no-install-recommends zip ldid python3 curl >/dev/null
+    # Разовый бандл заливается upload-macos-sdk.sh с Mac-а с Xcode.
+    - 'curl --silent --show-error --fail
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}"
+        -o /tmp/macos-sdk.artifactbundle.zip
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/espresso-sdk/${SWIFT_SDK_VERSION}/macos-sdk.artifactbundle.zip"'
+    - swift sdk install /tmp/macos-sdk.artifactbundle.zip
+    - project/scripts/make-distrib-linux.sh
+    - VERSION="$(python3 -c "import plistlib;print(plistlib.load(open('project/Info.plist','rb'))['CFBundleShortVersionString'])")"
     - echo "Версия: ${VERSION}"
     - 'curl --silent --show-error --fail
         --header "JOB-TOKEN: ${CI_JOB_TOKEN}"

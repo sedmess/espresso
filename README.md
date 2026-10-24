@@ -105,13 +105,30 @@ cd project
 
 ## CI/CD: релизы по кнопке
 
-`.gitlab-ci.yml` содержит джобу `publish-release` — запускается вручную кнопкой ▶ в списке пайплайнов GitLab. Она собирает дистрибутив (`project/scripts/make-distrib.sh`) и выкладывает zip в **Package Registry** (generic packages): *Deploy → Package Registry → `espresso`*, путь `espresso/<версия>/Espresso-<версия>.zip`. Версия берётся из `CFBundleShortVersionString` в `project/scripts/make-app.sh`.
+`.gitlab-ci.yml` содержит две ручные джобы — обе запускаются кнопкой ▶ в списке пайплайнов GitLab и выкладывают zip в **Package Registry** (generic packages): *Deploy → Package Registry → `espresso`*, путь `espresso/<версия>/Espresso-<версия>.zip`. Версия берётся из `CFBundleShortVersionString` в `project/Info.plist`.
 
-Для запуска нужен macOS-раннер с тегом `macos` (Xcode Command Line Tools):
+- **`publish-release`** — сборка на macOS-раннере с тегом `macos` (Xcode Command Line Tools):
 
-```bash
-gitlab-runner register --url https://gitlab.com --token <TOKEN> --executor shell --tag-list macos
-```
+  ```bash
+  gitlab-runner register --url https://gitlab.com --token <TOKEN> --executor shell --tag-list macos
+  ```
+
+- **`publish-release-linux`** — кросс-компиляция на обычном Linux-раннере (docker). Работает сразу на встроенных SaaS-раннерах GitLab.com, свой не обязателен. Требует разовой подготовки macOS SDK bundle:
+
+  ### Кросс-компиляция: разовая настройка (на Mac с Xcode)
+
+  1. Скачайте `Xcode.xip`, версия Swift в нём должна совпадать с `SWIFT_IMAGE`/`SWIFT_SDK_VERSION` в `.gitlab-ci.yml` (по умолчанию 6.0).
+  2. Соберите SDK bundle по README [swiftlang/swift-sdk-generator](https://github.com/swiftlang/swift-sdk-generator) (раздел про macOS SDK) — получится каталог `*.artifactbundle`.
+  3. Залейте его в Package Registry:
+
+     ```bash
+     export GITLAB_TOKEN=glpat-...   # токен с правом upload packages
+     project/scripts/upload-macos-sdk.sh /путь/к/*.artifactbundle 6.0
+     ```
+
+  Дальше джоба сама скачает бандл, соберёт приложение (`swift build --swift-sdk`), соберёт `Espresso.app` и опубликует релиз. Если обновляете тулчейн — пересоберите и перезалейте бандл, синхронно поменяв `SWIFT_IMAGE`/`SWIFT_SDK_VERSION`.
+
+  Подпись на Linux делается псевдо-подписью `ldid` (или без неё): для скачанного из сети приложения Gatekeeper в любом случае потребует ПКМ → «Открыть» при первом запуске — см. раздел выше.
 
 ## Удаление
 
