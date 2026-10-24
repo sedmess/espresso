@@ -12,7 +12,7 @@ APP="project/Espresso.app"
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
 
 mkdir -p dist
-STAGING="dist/staging"
+STAGING="dist/Espresso-${VERSION}"
 rm -rf "$STAGING"
 mkdir -p "$STAGING"
 cp -R "$APP" "$STAGING/Espresso.app"
@@ -20,7 +20,7 @@ cp README.md "$STAGING/README.md"
 
 rm -f "dist/Espresso-${VERSION}.zip"
 # ditto корректно упаковывает бандлы (подпись, метаданные, права)
-ditto -c -k --sequesterRsrc --keepParent "$STAGING" "dist/Espresso-${VERSION}.zip"
+ditto -c -k --keepParent "$STAGING" "dist/Espresso-${VERSION}.zip"
 rm -rf "$STAGING"
 
 echo ""
