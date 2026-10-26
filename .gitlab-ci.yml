@@ -32,13 +32,15 @@ publish-release:
     expire_in: 1 week
   script:
     - project/scripts/make-distrib.sh
-    - VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' project/Espresso.app/Contents/Info.plist)"
-    - echo "Версия: ${VERSION}"
-    - 'curl --silent --show-error --fail
-        --header "JOB-TOKEN: ${CI_JOB_TOKEN}"
-        --upload-file "dist/Espresso-${VERSION}.zip"
-        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/espresso/${VERSION}/Espresso-${VERSION}.zip"'
-    - echo "Опубликовано: ${CI_PROJECT_URL}/-/packages — espresso ${VERSION}"
+    - |
+      VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' project/Espresso.app/Contents/Info.plist)"
+      echo "Версия: ${VERSION}"
+    - |
+      curl --silent --show-error --fail \
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        --upload-file "dist/Espresso-${VERSION}.zip" \
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/espresso/${VERSION}/Espresso-${VERSION}.zip"
+    - 'echo "Опубликовано: ${CI_PROJECT_URL}/-/packages — espresso ${VERSION}"'
 
 publish-release-linux:
   stage: release
@@ -56,16 +58,19 @@ publish-release-linux:
     - apt-get update -qq >/dev/null
     - apt-get install -y -qq --no-install-recommends zip ldid python3 curl >/dev/null
     # Разовый бандл заливается upload-macos-sdk.sh с Mac-а с Xcode.
-    - 'curl --silent --show-error --fail
-        --header "JOB-TOKEN: ${CI_JOB_TOKEN}"
-        -o /tmp/macos-sdk.artifactbundle.zip
-        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/espresso-sdk/${SWIFT_SDK_VERSION}/macos-sdk.artifactbundle.zip"'
+    - |
+      curl --silent --show-error --fail \
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        -o /tmp/macos-sdk.artifactbundle.zip \
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/espresso-sdk/${SWIFT_SDK_VERSION}/macos-sdk.artifactbundle.zip"
     - swift sdk install /tmp/macos-sdk.artifactbundle.zip
     - project/scripts/make-distrib-linux.sh
-    - VERSION="$(python3 -c "import plistlib;print(plistlib.load(open('project/Info.plist','rb'))['CFBundleShortVersionString'])")"
-    - echo "Версия: ${VERSION}"
-    - 'curl --silent --show-error --fail
-        --header "JOB-TOKEN: ${CI_JOB_TOKEN}"
-        --upload-file "dist/Espresso-${VERSION}.zip"
-        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/espresso/${VERSION}/Espresso-${VERSION}.zip"'
-    - echo "Опубликовано: ${CI_PROJECT_URL}/-/packages — espresso ${VERSION}"
+    - |
+      VERSION="$(python3 -c "import plistlib;print(plistlib.load(open('project/Info.plist','rb'))['CFBundleShortVersionString'])")"
+      echo "Версия: ${VERSION}"
+    - |
+      curl --silent --show-error --fail \
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        --upload-file "dist/Espresso-${VERSION}.zip" \
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/espresso/${VERSION}/Espresso-${VERSION}.zip"
+    - 'echo "Опубликовано: ${CI_PROJECT_URL}/-/packages — espresso ${VERSION}"'
