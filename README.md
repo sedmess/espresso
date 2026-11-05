@@ -103,32 +103,20 @@ cd project
 
 > Готовые бинарники в этом архиве собраны под Apple Silicon (arm64). На Intel Mac пересоберите из исходников командой выше.
 
-## CI/CD: релизы по кнопке
+## CI/CD: автосборка в GitHub Actions
 
-`.gitlab-ci.yml` содержит две ручные джобы — обе запускаются кнопкой ▶ в списке пайплайнов GitLab и выкладывают zip в **Package Registry** (generic packages): *Deploy → Package Registry → `espresso`*, путь `espresso/<версия>/Espresso-<версия>.zip`. Версия берётся из `CFBundleShortVersionString` в `project/Info.plist`.
+`.github/workflows/build.yml` собирает приложение на раннере macOS (arm64) при каждом пуше в `main`, в pull request и по кнопке *Run workflow*; zip с `Espresso.app` доступен в артефактах джобы.
 
-- **`publish-release`** — сборка на macOS-раннере с тегом `macos` (Xcode Command Line Tools):
+**Релиз** публикуется автоматически при пуше тега, совпадающего с версией в `project/Info.plist` (`CFBundleShortVersionString`):
 
-  ```bash
-  gitlab-runner register --url https://gitlab.com --token <TOKEN> --executor shell --tag-list macos
-  ```
+```bash
+VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' project/Info.plist)
+git tag "v${VERSION}" && git push origin "v${VERSION}"
+```
 
-- **`publish-release-linux`** — кросс-компиляция на обычном Linux-раннере (docker). Работает сразу на встроенных SaaS-раннерах GitLab.com, свой не обязателен. Требует разовой подготовки macOS SDK bundle:
+В GitHub Release попадают `Espresso-<версия>.zip` и контрольная сумма `.sha256`.
 
-  ### Кросс-компиляция: разовая настройка (на Mac с Xcode)
-
-  1. Скачайте `Xcode.xip`, версия Swift в нём должна совпадать с `SWIFT_IMAGE`/`SWIFT_SDK_VERSION` в `.gitlab-ci.yml` (по умолчанию 6.0).
-  2. Соберите SDK bundle по README [swiftlang/swift-sdk-generator](https://github.com/swiftlang/swift-sdk-generator) (раздел про macOS SDK) — получится каталог `*.artifactbundle`.
-  3. Залейте его в Package Registry:
-
-     ```bash
-     export GITLAB_TOKEN=glpat-...   # токен с правом upload packages
-     project/scripts/upload-macos-sdk.sh /путь/к/*.artifactbundle 6.0
-     ```
-
-  Дальше джоба сама скачает бандл, соберёт приложение (`swift build --swift-sdk`), соберёт `Espresso.app` и опубликует релиз. Если обновляете тулчейн — пересоберите и перезалейте бандл, синхронно поменяв `SWIFT_IMAGE`/`SWIFT_SDK_VERSION`.
-
-  Подпись на Linux делается псевдо-подписью `ldid` (или без неё): для скачанного из сети приложения Gatekeeper в любом случае потребует ПКМ → «Открыть» при первом запуске — см. раздел выше.
+> В репозитории также сохранён `.gitlab-ci.yml` для зеркала в GitLab (ручные джобы с публикацией в GitLab Package Registry, включая кросс-компиляцию на Linux через macOS SDK bundle — разовая подготовка описана в истории README).
 
 ## Удаление
 
@@ -150,3 +138,7 @@ project/
 ├── Sources/EspressoHelper/main.swift  # setuid-помощник: только pmset disablesleep 0|1
 └── scripts/make-app.sh        # сборка релиза и упаковка в Espresso.app
 ```
+
+## Лицензия
+
+[MIT](LICENSE) — используйте, форкайте, распространяйте свободно.
