@@ -127,6 +127,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var clamshellClosedAt: Date?
     private var forcedDisplaySleep = false
     private var lastForceAttempt: Date?
+    /// Крышка закрыта при активном внешнем дисплее — гашение экранов отложено:
+    /// пользователь работает за монитором. Перепроверяется каждый тик.
+    private var lidDisplaySleepDeferred = false
     private var cachedDisplaySleepMinutes: (battery: Int?, ac: Int?) = (nil, nil)
 
     private static let displayPollInterval: TimeInterval = 2
@@ -873,6 +876,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         displayTimer?.invalidate()
         displayTimer = nil
         clamshellClosedAt = nil
+        lidDisplaySleepDeferred = false
     }
 
     private func displayTick() {
@@ -884,6 +888,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let clamshellClosed = IOKitReader.clamshellClosedNow()
         tickWhileActive(clamshellClosed: clamshellClosed)
         tickClamshellEvents(closed: clamshellClosed)
+        tickDeferredLidDisplaySleep(closed: clamshellClosed)
 
         // Пока защита снята («пока активен» разрешил сон), системные таймеры работают сами.
         guard assertionActive else { return }
@@ -894,7 +899,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// События закрытия крышки (по переходу, с задержкой на переконфигурацию экранов):
-    /// «разрешить сон сразу» для режима «пока активен» и гашение экранов.
+    /// «разрешить сон сразу» для режима «пока активен» и гашение экранов — но только
+    /// если нет активного внешнего дисплея (иначе это clamshell-режим: работают за монитором).
     private func tickClamshellEvents(closed: Bool?) {
         guard let closed else { return }
 
@@ -903,6 +909,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if !closed {
             clamshellClosedAt = nil
+            lidDisplaySleepDeferred = false
         }
         lastClamshellClosed = closed
 
@@ -912,12 +919,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clamshellClosedAt = nil
 
         if Settings.displaySleepOnLidCloseEnabled {
-            forceDisplaySleep(reason: "крышка закрыта")
+            if Self.hasActiveExternalDisplay() {
+                // Крышку закрыли, чтобы работать за монитором (clamshell-режим):
+                // усыпление экранов погасило бы и монитор, и сессию заблокировало.
+                lidDisplaySleepDeferred = true
+                NSLog("Espresso: крышка закрыта при активном внешнем дисплее — экран не гасится")
+            } else {
+                forceDisplaySleep(reason: "крышка закрыта")
+            }
         }
         if Settings.lidIdleMinutes == 0, case .whileActive = mode,
            !sleepAllowedInActiveMode, assertionActive {
             allowSleepWhenIdle()
         }
+    }
+
+    /// Крышка закрыта при активном внешнем дисплее: экраны оставляем работать.
+    /// Если монитор отключат, пока крышка закрыта, — усыпляем экраны, чтобы мак
+    /// не остался разблокированным без единого дисплея.
+    private func tickDeferredLidDisplaySleep(closed: Bool?) {
+        guard lidDisplaySleepDeferred else { return }
+        guard closed == true, Settings.displaySleepOnLidCloseEnabled else {
+            lidDisplaySleepDeferred = false
+            return
+        }
+        guard Self.hasActiveExternalDisplay() else {
+            lidDisplaySleepDeferred = false
+            forceDisplaySleep(reason: "внешний дисплей отключён при закрытой крышке")
+            return
+        }
+    }
+
+    /// Активен ли внешний (не встроенный) дисплей.
+    private static func hasActiveExternalDisplay() -> Bool {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return false }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        var written: UInt32 = 0
+        guard CGGetActiveDisplayList(count, &displays, &written) == .success else { return false }
+        return displays.prefix(Int(written)).contains { CGDisplayIsBuiltin($0) == 0 }
     }
 
     private func tickIdleDisplay() {
