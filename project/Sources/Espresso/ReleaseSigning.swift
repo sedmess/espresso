@@ -5,7 +5,7 @@ import Foundation
 
 /// Подлинность обновления: манифест релиза подписан ключом автора (Ed25519), открытый
 /// ключ зашит в приложение. Подпись самого бандла — ad-hoc и доказывает лишь целостность.
-/// Подписывает `scripts/release-sign.swift`.
+/// Подписывает `scripts/release-sign.mjs`.
 enum ReleaseSigning {
     /// Открытый ключ (32 байта, base64).
     static let publicKeyBase64 = "PZHz07QoRwN4hfAQAhZPjdw6v2f35H68aNbHfTk2Dgc="

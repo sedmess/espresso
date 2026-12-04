@@ -151,7 +151,7 @@ VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' project
 git tag "v${VERSION}" && git push origin "v${VERSION}"
 ```
 
-В GitHub Release попадают `Espresso-<версия>.zip`, контрольная сумма `.sha256` и подпись `Espresso-<версия>.sig`. Подписывает джоба `release`: она запускается только для тегов, единственная имеет право писать в репозиторий и единственная видит секрет `RELEASE_SIGNING_KEY` — закрытый ключ Ed25519 в base64. Пару ключей создаёт `swift project/scripts/release-sign.swift keygen <файл>`. Без секрета релиз не публикуется: обновление без подписи выходить не должно. Actions закреплены по коммитам; в настройках окружения `release` стоит включить обязательное подтверждение, а в настройках репозитория — неизменяемые релизы (immutable releases).
+В GitHub Release попадают `Espresso-<версия>.zip`, контрольная сумма `.sha256` и подпись `Espresso-<версия>.sig`. Подписывает джоба `release`: она запускается только для тегов, единственная имеет право писать в репозиторий и единственная видит секрет `RELEASE_SIGNING_KEY` — закрытый ключ Ed25519 в base64. Пару ключей создаёт `node project/scripts/release-sign.mjs keygen <файл>`. Без секрета релиз не публикуется: обновление без подписи выходить не должно. Actions закреплены по коммитам; в настройках окружения `release` стоит включить обязательное подтверждение, а в настройках репозитория — неизменяемые релизы (immutable releases).
 
 > В репозитории также сохранён `.gitlab-ci.yml` для зеркала в GitLab (ручные джобы с публикацией в GitLab Package Registry, включая кросс-компиляцию на Linux через macOS SDK bundle — разовая подготовка описана в истории README).
 
@@ -184,7 +184,7 @@ project/
 ├── Sources/EspressoHelper/main.swift  # setuid-помощник: только pmset disablesleep 0|1
 ├── scripts/make-app.sh        # сборка релиза и упаковка в Espresso.app
 ├── scripts/build-info.sh      # метка сборки: хеш коммита / -dirty / пусто на теге
-└── scripts/release-sign.swift # ключи, подпись и проверка манифеста релиза
+└── scripts/release-sign.mjs   # ключи, подпись и проверка манифеста релиза
 ```
 
 ## Лицензия
