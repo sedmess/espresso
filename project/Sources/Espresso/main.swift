@@ -93,6 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let thresholdMenuItem = NSMenuItem()
     private let displayIdleMenuItem = NSMenuItem()
     private let displayLidMenuItem = NSMenuItem()
+    private let versionMenuItem = NSMenuItem()
 
     private var cachedActiveIcon: NSImage?
     private var cachedInactiveIcon: NSImage?
@@ -185,12 +186,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cachedActiveIcon = activeIconImage()
         cachedInactiveIcon = inactiveIconImage()
 
+        let menu = makeMenu()
+
+        // Диагностический запуск заканчивается здесь: без иконки в меню-баре,
+        // до мониторинга и восстановления режима.
+        if args.contains("--dump-menu") {
+            refreshMenuStates()
+            updateStateText()
+            dumpMenu(menu)
+            exit(0)
+        }
+
         migrateStatusItemAutosavePosition()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         // Позиция, выставленная ⌘-перетаскиванием, сохраняется по autosaveName
         // и восстанавливается при следующих запусках.
         statusItem.autosaveName = "EspressoItem"
-        statusItem.menu = makeMenu()
+        statusItem.menu = menu
 
         registerSleepWakeNotifications()
         startBatteryMonitoring()
@@ -198,6 +210,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         adoptPersistedState()
 
         updateUI()
+    }
+
+    // MARK: - Диагностика
+
+    /// `--dump-menu`: печатает структуру меню и текущие отметки (проверка без экрана).
+    private func dumpMenu(_ menu: NSMenu) {
+        func dump(_ menu: NSMenu, indent: String) {
+            for item in menu.items {
+                var line = item.isSeparatorItem ? "—" : item.title
+                if item.state == .on { line += "  ✓" }
+                if item.isHidden { line += "  [hidden]" }
+                if !item.isEnabled { line += "  [disabled]" }
+                print(indent + line)
+                if let submenu = item.submenu {
+                    dump(submenu, indent: indent + "    ")
+                }
+            }
+        }
+        dump(menu, indent: "")
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -277,6 +308,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         chartItem.target = self
         menu.addItem(chartItem)
         menu.addItem(.separator())
+
+        // Релизная сборка — «Espresso 1.6», из коммита или с правками — «Espresso 1.6 (a1b2c3d-dirty)».
+        versionMenuItem.title = BuildInfo.displayString
+        versionMenuItem.isEnabled = false
+        menu.addItem(versionMenuItem)
 
         let quitItem = NSMenuItem(title: "Выход", action: #selector(quit(_:)), keyEquivalent: "q")
         quitItem.target = self
@@ -1293,7 +1329,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         stateMenuItem.title = statusText
-        statusItem.button?.toolTip = statusText
+        // До создания иконки (диагностика `--dump-menu`) statusItem ещё nil.
+        statusItem?.button?.toolTip = statusText
 
         if mode != nil {
             toggleMenuItem.title = "Выключить режим без сна"

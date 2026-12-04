@@ -31,6 +31,19 @@ cp "$BIN/Espresso" "$APP/Contents/MacOS/Espresso"
 cp "$BIN/EspressoHelper" "$APP/Contents/MacOS/EspressoHelper"
 cp Info.plist "$APP/Contents/Info.plist"
 
+# Метка сборки → CFBundleVersion бандла (то же, что make-app.sh на macOS).
+BUILD="$(scripts/build-info.sh "$VERSION")"
+python3 - "$APP/Contents/Info.plist" "$BUILD" <<'EOF'
+import plistlib, sys
+path, build = sys.argv[1], sys.argv[2]
+with open(path, 'rb') as f:
+    info = plistlib.load(f)
+info['CFBundleVersion'] = build
+with open(path, 'wb') as f:
+    plistlib.dump(info, f, fmt=plistlib.FMT_XML)
+EOF
+echo "Сборка: версия ${VERSION}, метка: ${BUILD:-релиз}"
+
 # Псевдо-подпись (аналог ad-hoc codesign). Не критично: хелпер ставится
 # через sudo cp, строгой проверки подписи нет; Gatekeeper и так требует
 # ПКМ → Открыть для скачанных приложений.

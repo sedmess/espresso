@@ -71,6 +71,17 @@ macOS не даёт приложениям программно закрепит
 
 Журнал — JSON-lines в `~/Library/Application Support/dev.serge.espresso/activity.jsonl`: сэмпл простоя каждые 30 секунд (чтение kernel HID idle, микросекунды) + события. Хранение ~8 дней, есть кнопка «Очистить журнал». При первом запуске история снов бэкфиллится из `pmset -g log`.
 
+### Версия
+
+Внизу меню показывается версия:
+
+- `Espresso 1.6` — релизная сборка (коммит с тегом `v1.6`, чистое дерево);
+- `Espresso 1.6 (a1b2c3d)` — сборка из произвольного коммита;
+- `Espresso 1.6 (a1b2c3d-dirty)` — в рабочем дереве были незакоммиченные правки;
+- `Espresso 1.6 (nogit)` — исходники без `.git` (например, архив исходников с GitHub).
+
+Так локальные и экспериментальные сборки отличают от релиза: по меню сразу видно, что запущено нечто иное.
+
 ## Что происходит под капотом
 
 - IOKit-assertion `PreventSystemSleep` — блокировка сна системы (как в Caffeine).
@@ -99,6 +110,15 @@ xattr -dr com.apple.quarantine Espresso.app
 ```bash
 cd project
 ./scripts/make-app.sh   # swift build -c release + сборка Espresso.app
+```
+
+Скрипт дописывает в `Info.plist` собранного бандла метку сборки (`CFBundleVersion`) — её считает `scripts/build-info.sh`: короткий хеш коммита и `-dirty`, если есть незакоммиченные правки; для релизного коммита (тег `v<версия>`) метка пуста. Исходный `project/Info.plist` не меняется — версия по-прежнему живёт только в нём.
+
+Диагностические флаги запуска (проверка без экрана; состояние не меняют, работают и при уже запущенном Espresso):
+
+```bash
+Espresso.app/Contents/MacOS/Espresso --dump-menu                 # структура меню, отметки, строка версии
+Espresso.app/Contents/MacOS/Espresso --dump-icon /tmp/espresso   # PNG-иконки режима: /tmp/espresso-on.png и -off.png
 ```
 
 > Готовые бинарники в этом архиве собраны под Apple Silicon (arm64). На Intel Mac пересоберите из исходников командой выше.
@@ -135,8 +155,10 @@ sudo rm /Library/PrivilegedHelperTools/dev.serge.espresso.helper
 project/
 ├── Package.swift              # Swift Package Manager: Espresso + EspressoHelper
 ├── Sources/Espresso/main.swift        # приложение: иконка-трей, меню, power-логика
+├── Sources/Espresso/BuildInfo.swift   # версия и метка сборки, сравнение версий
 ├── Sources/EspressoHelper/main.swift  # setuid-помощник: только pmset disablesleep 0|1
-└── scripts/make-app.sh        # сборка релиза и упаковка в Espresso.app
+├── scripts/make-app.sh        # сборка релиза и упаковка в Espresso.app
+└── scripts/build-info.sh      # метка сборки: хеш коммита / -dirty / пусто на теге
 ```
 
 ## Лицензия
