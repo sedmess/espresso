@@ -197,6 +197,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             exit(0)
         }
 
+        // Второй экземпляр не запускаем — до всего, что трогает настройки сна.
+        guard acquireSingleInstanceLock() else {
+            NSLog("Espresso: уже запущен другой экземпляр — этот завершается")
+            let alert = NSAlert()
+            alert.messageText = "Espresso уже запущен"
+            alert.informativeText = "Второй экземпляр не запускаю: он конфликтовал бы с первым за настройки сна."
+            alert.addButton(withTitle: "OK")
+            present(alert) { _ in exit(2) }
+            return
+        }
+
         migrateStatusItemAutosavePosition()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         // Позиция, выставленная ⌘-перетаскиванием, сохраняется по autosaveName
@@ -231,6 +242,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dump(menu, indent: "")
     }
 
+    // MARK: - Один экземпляр
+
+    /// Второй экземпляр стал бы вторым управляющим `disablesleep`: у одного включён режим,
+    /// а другой при выходе его откатит. Блокировка на файле атомарна и снимается ядром
+    /// при смерти процесса — «залипшего» состояния не бывает.
+    private static let instanceLockPath: String = {
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(BuildInfo.bundleIdentifier, isDirectory: true).path
+        return directory + "/instance.lock"
+    }()
+    /// Дескриптор держим до выхода; O_CLOEXEC — чтобы дети (pmset, помощник перезапуска)
+    /// не унаследовали блокировку.
+    private var instanceLockDescriptor: Int32 = -1
+
+    /// false — уже запущен другой экземпляр. Если проверка сама недоступна — true:
+    /// не лишать приложение запуска из-за файла блокировки.
+    private func acquireSingleInstanceLock() -> Bool {
+        let path = Self.instanceLockPath
+        try? FileManager.default.createDirectory(
+            atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        let descriptor = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
+        guard descriptor >= 0 else {
+            NSLog("Espresso: не открыть файл блокировки (%s) — запускаюсь без защиты от повторного запуска",
+                  strerror(errno))
+            return true
+        }
+        if flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            if errno == EWOULDBLOCK {
+                close(descriptor)
+                return false
+            }
+            NSLog("Espresso: flock не удался (%s) — запускаюсь без защиты от повторного запуска",
+                  strerror(errno))
+            close(descriptor)
+            return true
+        }
+        instanceLockDescriptor = descriptor
+        return true
+    }
+
+    // MARK: - Диалоги
+
+    /// Модальный алерт. Приложение — accessory, поэтому перед показом выводим его
+    /// на передний план. Модалку запускаем из колбэка run loop, а не из блока главной
+    /// очереди: пока блок не вернулся, очередь не обслуживается — стояли бы обработчики
+    /// сна/пробуждения и завершения смены режима.
+    private func present(_ alert: NSAlert, completion: @escaping (NSApplication.ModalResponse) -> Void) {
+        let timer = Timer(timeInterval: 0, repeats: false) { _ in
+            NSApp.comeToFront()
+            completion(alert.runModal())
+        }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Обычный выход — всё выключаем и ничего не восстанавливаем при следующем запуске.
         Self.persistActiveMode(nil)
@@ -243,6 +308,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 Self.runPrivilegedSync("/usr/bin/pmset -a disablesleep 0")
             }
+        }
+        if instanceLockDescriptor >= 0 {
+            flock(instanceLockDescriptor, LOCK_UN)
+            close(instanceLockDescriptor)
+            instanceLockDescriptor = -1
         }
         return .terminateNow
     }
