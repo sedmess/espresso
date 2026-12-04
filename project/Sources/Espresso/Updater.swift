@@ -477,13 +477,29 @@ final class Updater {
         if let displaced = displacedBundleURL {
             try? FileManager.default.removeItem(at: displaced)
         }
-        // Команды — по абсолютным путям: помощник наследует окружение процесса.
-        let script = #"while /bin/kill -0 "$1" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open "$2" || /usr/bin/osascript -e 'display notification "Не удалось перезапустить Espresso — откройте его вручную." with title "Espresso"'; /bin/rm -rf "$3""#
+        // LaunchServices убирает запись о «работающем» приложении не сразу после смерти
+        // процесса. Если открыть приложение в этот промежуток, open найдёт уже
+        // завершающееся приложение, попробует его активировать и упадёт с -600 — так
+        // после обновления до 1.7 Espresso не перезапустился. Поэтому помощник выжидает,
+        // запускает именно новую копию (-n), убеждается по процессу, что она появилась,
+        // и только после нескольких неудач уведомляет. Команды — по абсолютным путям:
+        // помощник наследует окружение процесса.
+        let script = #"""
+        while /bin/kill -0 "$1" 2>/dev/null; do /bin/sleep 0.2; done
+        /bin/sleep 0.5
+        n=0
+        until /usr/bin/open -n "$2" 2>/dev/null; do n=$((n + 1)); [ "$n" -lt 3 ] || break; /bin/sleep 1; done
+        w=0
+        while [ "$n" -lt 3 ] && [ "$w" -lt 15 ] && ! /usr/bin/pgrep -x "$4" >/dev/null 2>&1; do /bin/sleep 0.2; w=$((w + 1)); done
+        if [ "$n" -ge 3 ] || [ "$w" -ge 15 ]; then /usr/bin/osascript -e 'display notification "Не удалось перезапустить Espresso — откройте его вручную." with title "Espresso"'; fi
+        /bin/rm -rf "$3"
+        """#
         let helper = Process()
         helper.executableURL = URL(fileURLWithPath: "/bin/sh")
         helper.arguments = ["-c", script, "sh",
                             String(ProcessInfo.processInfo.processIdentifier),
-                            installedBundleURL.path, stagingDirectory.path]
+                            installedBundleURL.path, stagingDirectory.path,
+                            ProcessInfo.processInfo.processName]
         helper.standardInput = FileHandle.nullDevice
         helper.standardOutput = FileHandle.nullDevice
         helper.standardError = FileHandle.nullDevice
