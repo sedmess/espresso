@@ -94,6 +94,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let displayIdleMenuItem = NSMenuItem()
     private let displayLidMenuItem = NSMenuItem()
     private let versionMenuItem = NSMenuItem()
+    private let updateMenuItem = NSMenuItem()
+
+    // Обновления
+    private static let updateCheckTitle = "Проверить обновления…"
+    private var updateMenuTitle = AppDelegate.updateCheckTitle
+    private var updateInFlight = false
+    /// Выход ради перезапуска после обновления: режим сохраняем, новая версия его восстановит.
+    private var relaunchingForUpdate = false
+    private var progressPanel: UpdateProgressPanel?
+    /// Ожидание конца смены режима, затянувшейся на момент выхода.
+    private var terminationTimer: Timer?
 
     private var cachedActiveIcon: NSImage?
     private var cachedInactiveIcon: NSImage?
@@ -141,6 +152,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private static let installedHelperURL = URL(fileURLWithPath: "/Library/PrivilegedHelperTools/dev.serge.espresso.helper")
 
+    /// Протокол помощника, нужный этому приложению. 1 — исходный: `--disablesleep 0|1`.
+    /// Поднимать вместе с helperProtocolVersion в Sources/EspressoHelper/main.swift и только
+    /// когда меняется сам протокол: пересборка помощника с тем же протоколом не должна
+    // требовать у пользователя пароль.
+    private static let requiredHelperProtocol = 1
+
     private static let durationOptions: [(title: String, minutes: Int)] = [
         ("10 минут", 10),
         ("30 минут", 30),
@@ -182,29 +199,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             dumpIcons(to: args[2])
             exit(0)
         }
+        // --feed <url>: лента обновлений для стенда (подпись автора обязательна и на ней).
+        if let index = args.firstIndex(of: "--feed"), index + 1 < args.count,
+           !Updater.shared.setFeed(args[index + 1]) {
+            NSLog("Espresso: --feed — ожидался адрес http(s):// или file://")
+        }
 
         cachedActiveIcon = activeIconImage()
         cachedInactiveIcon = inactiveIconImage()
 
         let menu = makeMenu()
 
-        // Диагностический запуск заканчивается здесь: без иконки в меню-баре,
-        // до мониторинга и восстановления режима.
+        // Диагностические запуски заканчиваются здесь: без иконки в меню-баре,
+        // до блокировки на второй экземпляр, мониторинга и восстановления режима.
         if args.contains("--dump-menu") {
             refreshMenuStates()
             updateStateText()
             dumpMenu(menu)
             exit(0)
         }
+        if args.contains("--check-update") {
+            checkUpdateFromCommandLine()
+            return
+        }
 
         // Второй экземпляр не запускаем — до всего, что трогает настройки сна.
         guard acquireSingleInstanceLock() else {
             NSLog("Espresso: уже запущен другой экземпляр — этот завершается")
+            if args.contains("--self-update") {
+                Self.writeToStandardError("Espresso уже запущен — обновление не запущено.")
+                exit(2)
+            }
             let alert = NSAlert()
             alert.messageText = "Espresso уже запущен"
             alert.informativeText = "Второй экземпляр не запускаю: он конфликтовал бы с первым за настройки сна."
             alert.addButton(withTitle: "OK")
             present(alert) { _ in exit(2) }
+            return
+        }
+        // --self-update: проверить и поставить обновление без иконки, диалогов и
+        // восстановления режима, затем завершиться с кодом.
+        if args.contains("--self-update") {
+            startHeadlessUpdate()
             return
         }
 
@@ -297,13 +333,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Смена режима ещё идёт (например, не закрыт запрос пароля на установку
+        // помощника): решать «откатывать ли disablesleep» по устаревшему pmsetProtected
+        // нельзя — вышли бы, а поздний pmset -a disablesleep 1 остался бы без приложения.
+        guard !busy, !transitioning else {
+            if terminationTimer == nil {
+                let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+                    guard let self, !self.busy, !self.transitioning else { return }
+                    self.terminationTimer?.invalidate()
+                    self.terminationTimer = nil
+                    self.finishTermination()
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                terminationTimer = timer
+            }
+            return .terminateLater
+        }
+        finishTermination()
+        return .terminateNow
+    }
+
+    private func finishTermination() {
         // Обычный выход — всё выключаем и ничего не восстанавливаем при следующем запуске.
-        Self.persistActiveMode(nil)
+        // Перезапуск после обновления — режим сохраняем: новая версия его восстановит.
+        if !relaunchingForUpdate {
+            Self.persistActiveMode(nil)
+        }
         stopCountdown()
         stopDisplayWatch()
         releaseAssertion()
         if pmsetProtected {
-            if Self.isHelperReady() {
+            if Self.isHelperInstalled() {
                 _ = Self.runHelperSync("0")
             } else {
                 Self.runPrivilegedSync("/usr/bin/pmset -a disablesleep 0")
@@ -314,7 +375,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             close(instanceLockDescriptor)
             instanceLockDescriptor = -1
         }
-        return .terminateNow
+        if relaunchingForUpdate {
+            Updater.shared.completeRelaunch()
+        }
     }
 
     // MARK: - Позиция иконки в меню-баре
@@ -379,10 +442,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(chartItem)
         menu.addItem(.separator())
 
+        updateMenuItem.title = Self.updateCheckTitle
+        updateMenuItem.action = #selector(checkForUpdates(_:))
+        updateMenuItem.target = self
+        menu.addItem(updateMenuItem)
+
         // Релизная сборка — «Espresso 1.6», из коммита или с правками — «Espresso 1.6 (a1b2c3d-dirty)».
         versionMenuItem.title = BuildInfo.displayString
         versionMenuItem.isEnabled = false
         menu.addItem(versionMenuItem)
+        menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "Выход", action: #selector(quit(_:)), keyEquivalent: "q")
         quitItem.target = self
@@ -509,6 +578,243 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ChartWindowController.shared.open()
     }
 
+    @objc private func checkForUpdates(_ sender: Any?) {
+        startUpdateCheck()
+    }
+
+    // MARK: - Обновления
+
+    private func startUpdateCheck() {
+        guard !updateInFlight else { return }
+        updateInFlight = true
+        updateMenuTitle = "Проверяю обновления…"
+        updateUI()
+
+        Updater.shared.fetchLatestRelease { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                NSLog("Espresso: проверка обновлений не удалась — %@", Self.updateErrorText(error))
+                self.finishUpdateFlow()
+                self.showUpdateAlert("Не удалось проверить обновления", error, release: nil)
+            case .success(let release):
+                self.finishUpdateFlow()
+                guard BuildInfo.isVersion(release.version, newerThan: BuildInfo.version) else {
+                    self.showInfo("Обновлений нет", "У вас последняя версия — \(BuildInfo.displayString).")
+                    return
+                }
+                guard release.signatureURL != nil else {
+                    self.showUpdateAlert(
+                        "Не удалось установить обновление",
+                        Updater.UpdateError.unsignedRelease(release.version),
+                        release: release
+                    )
+                    return
+                }
+                self.confirmInstall(release)
+            }
+        }
+    }
+
+    private func confirmInstall(_ release: Updater.Release) {
+        let alert = NSAlert()
+        alert.messageText = "Доступна новая версия — Espresso \(release.version)"
+        var text = "Установлена версия \(BuildInfo.version). Обновление скачается с GitHub, "
+            + "проверяется подписью автора, приложение перезапустится — режим без сна сохранится."
+        let notes = Self.plainText(release.notes)
+        if !notes.isEmpty {
+            text += "\n\n" + Self.truncated(notes, maxLength: 600)
+        }
+        text += "\n\n" + release.pageURL.absoluteString
+        alert.informativeText = text
+        alert.addButton(withTitle: "Обновить")
+        alert.addButton(withTitle: "Не сейчас")
+        present(alert) { [weak self] response in
+            if response == .alertFirstButtonReturn {
+                self?.installUpdate(release)
+            }
+        }
+    }
+
+    private func installUpdate(_ release: Updater.Release) {
+        updateInFlight = true
+        updateMenuTitle = "Устанавливаю обновление…"
+        updateUI()
+
+        let panel = UpdateProgressPanel()
+        progressPanel = panel
+        let downloading = "Загружаю Espresso \(release.version)…"
+        panel.present(text: downloading)
+
+        Updater.shared.fetch(release, progress: { [weak self] fraction in
+            self?.progressPanel?.update(text: downloading, fraction: fraction)
+        }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                self.updateFailed(error, release: release)
+            case .success(let archive):
+                self.progressPanel?.update(text: "Устанавливаю Espresso \(release.version)…", fraction: nil)
+                Updater.shared.install(release, archive: archive) { [weak self] result in
+                    guard let self else { return }
+                    switch result {
+                    case .failure(let error):
+                        self.updateFailed(error, release: release)
+                    case .success:
+                        self.progressPanel?.update(text: "Перезапускаю…", fraction: nil)
+                        self.relaunchingForUpdate = true
+                        NSApp.terminate(self)
+                    }
+                }
+            }
+        }
+    }
+
+    private func updateFailed(_ error: Error, release: Updater.Release) {
+        NSLog("Espresso: обновление до %@ не удалось — %@", release.version, Self.updateErrorText(error))
+        finishUpdateFlow()
+        showUpdateAlert("Не удалось установить обновление", error, release: release)
+    }
+
+    private func finishUpdateFlow() {
+        progressPanel?.close()
+        progressPanel = nil
+        updateInFlight = false
+        updateMenuTitle = Self.updateCheckTitle
+        updateUI()
+    }
+
+    private func showInfo(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.addButton(withTitle: "OK")
+        present(alert) { _ in }
+    }
+
+    private func showUpdateAlert(_ title: String, _ error: Error, release: Updater.Release?) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.alertStyle = .warning
+        var text = Self.updateErrorText(error)
+        if let release {
+            text += "\n\nМожно скачать вручную:\n" + release.pageURL.absoluteString
+        }
+        alert.informativeText = text
+        alert.addButton(withTitle: "OK")
+        if release != nil {
+            alert.addButton(withTitle: "Открыть страницу релиза")
+        }
+        present(alert) { response in
+            if response == .alertSecondButtonReturn, let url = release?.pageURL {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    // MARK: - Обновления из командной строки
+
+    /// `--check-update`: последний релиз и вердикт «новее ли», без установки; работает
+    /// и при запущенном Espresso. Код выхода: 0 — обновлений нет, 10 — есть, 1 — ошибка.
+    private func checkUpdateFromCommandLine() {
+        Updater.shared.fetchLatestRelease { result in
+            switch result {
+            case .success(let release):
+                let newer = BuildInfo.isVersion(release.version, newerThan: BuildInfo.version)
+                print("установлена: \(BuildInfo.version) метка [\(BuildInfo.build)]")
+                print("последний релиз: \(release.version) — «\(Self.plainText(release.name))»")
+                print("новее установленной: \(newer)")
+                print("подписан автором: \(release.signatureURL != nil)")
+                print("страница: \(release.pageURL.absoluteString)")
+                print("архив: \(release.zipURL.absoluteString)")
+                let notes = Self.truncated(Self.plainText(release.notes), maxLength: 200)
+                if !notes.isEmpty { print("примечания: \(notes)") }
+                if newer && release.signatureURL == nil {
+                    Self.writeToStandardError("Релиз \(release.version) новее, но не подписан автором.")
+                    exit(1)
+                }
+                exit(newer ? 10 : 0)
+            case .failure(let error):
+                Self.writeToStandardError("Не удалось проверить обновления: \(Self.updateErrorText(error))")
+                exit(1)
+            }
+        }
+    }
+
+    /// `--self-update`: проверить и поставить обновление без диалогов, иконки и
+    /// восстановления режима, затем завершиться. Код выхода: 0 — готово или обновлений
+    /// нет, 1 — ошибка, 2 — Espresso уже запущен. Ход — в stderr.
+    private func startHeadlessUpdate() {
+        Updater.shared.fetchLatestRelease { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                self.headlessFailure("Не удалось проверить обновления", error)
+            case .success(let release):
+                guard BuildInfo.isVersion(release.version, newerThan: BuildInfo.version) else {
+                    Self.writeToStandardError("Установлена последняя версия — \(BuildInfo.version).")
+                    exit(0)
+                }
+                Self.writeToStandardError("Доступна версия \(release.version) — загружаю.")
+                Updater.shared.fetch(release, progress: { _ in }) { result in
+                    switch result {
+                    case .failure(let error):
+                        self.headlessFailure("Не удалось загрузить обновление", error)
+                    case .success(let archive):
+                        Updater.shared.install(release, archive: archive) { result in
+                            switch result {
+                            case .failure(let error):
+                                self.headlessFailure("Не удалось установить обновление", error)
+                            case .success:
+                                Self.writeToStandardError("Установлено — перезапускаю.")
+                                Updater.shared.completeRelaunch()
+                                exit(0)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func headlessFailure(_ title: String, _ error: Error) {
+        let line = "\(title): \(Self.updateErrorText(error))"
+        NSLog("Espresso: %@", line)
+        Self.writeToStandardError(line)
+        exit(1)
+    }
+
+    private static func writeToStandardError(_ line: String) {
+        FileHandle.standardError.write(Data((line + "\n").utf8))
+    }
+
+    /// Текст ошибки для диалога и командной строки: свои сообщения — как есть,
+    /// частые сетевые — по-русски, остальное — системная формулировка.
+    static func updateErrorText(_ error: Error) -> String {
+        if let text = (error as? Updater.UpdateError)?.errorDescription
+            ?? (error as? ReleaseSigning.SignatureError)?.errorDescription
+            ?? (error as? Digest.DigestError)?.errorDescription {
+            return text
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet:
+                return "Нет соединения с интернетом."
+            case .timedOut:
+                return "GitHub не отвечает — слишком долгое ожидание."
+            case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+                 .networkConnectionLost, .secureConnectionFailed:
+                return "Не удаётся соединиться с GitHub."
+            default:
+                break
+            }
+        }
+        if error is DecodingError {
+            return "GitHub прислал неожиданный ответ."
+        }
+        return error.localizedDescription
+    }
+
     @objc private func quit(_ sender: Any?) {
         NSApp.terminate(self)
     }
@@ -617,7 +923,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private static func setDisablesSleepSync(_ disabled: Bool) -> Bool {
         let value = disabled ? "1" : "0"
-        if isHelperReady() {
+        // Помощник мог устареть по протоколу после обновления приложения — тогда
+        // переустанавливаем его (через обычный запрос прав), а не пользуемся старым.
+        if isHelperInstalled() && isHelperCurrent() {
             return runHelperSync(value)
         }
         if installHelperSync() {
@@ -908,7 +1216,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             box.handler()
         }
         if let source = IOPSNotificationCreateRunLoopSource(callback, context)?.takeRetainedValue() {
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+            // .commonModes, а не .defaultMode: иначе события батареи не доставляются,
+            // пока открыто меню статус-итема или модальный диалог.
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
             powerRunLoopSource = source
         }
     }
@@ -995,6 +1305,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tickWhileActive(clamshellClosed: clamshellClosed)
         tickClamshellEvents(closed: clamshellClosed)
         tickDeferredLidDisplaySleep(closed: clamshellClosed)
+
+        // Страховка к уведомлениям питания: авто-выключение по заряду не должно
+        // зависеть от того, в каком режиме работает run loop.
+        refreshBatteryState()
+        checkBatteryAutoOff()
 
         // Пока защита снята («пока активен» разрешил сон), системные таймеры работают сами.
         guard assertionActive else { return }
@@ -1159,8 +1474,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Privileged helper
 
-    private static func isHelperReady() -> Bool {
+    /// Помощник установлен и им можно пользоваться — в том числе старой версией,
+    /// чтобы откатить disablesleep при выходе.
+    private static func isHelperInstalled() -> Bool {
         FileManager.default.isExecutableFile(atPath: installedHelperURL.path)
+    }
+
+    /// Установленный помощник не старее нужного этому приложению протокола: устаревший
+    /// переустанавливается при включении режима (через обычный запрос прав).
+    private static func isHelperCurrent() -> Bool {
+        let reported = runProcess(installedHelperURL.path, ["--protocol"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Первые выпуски помощника не знают команды --protocol — это и есть протокол 1.
+        return (reported.flatMap { Int($0) } ?? 1) >= requiredHelperProtocol
     }
 
     private static var bundledHelperURL: URL {
@@ -1355,6 +1681,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         durationMenuItem.isEnabled = !busy && !transitioning
         whileActiveMenuItem.isEnabled = !busy && !transitioning
         thresholdMenuItem.isEnabled = !busy && !transitioning
+        updateMenuItem.title = updateMenuTitle
+        updateMenuItem.isEnabled = BuildInfo.isAppBundle && !updateInFlight
         durationMenuItem.title = on ? "Переключить на…" : "Включить на…"
 
         var isWhileActive = false
@@ -1476,6 +1804,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return String(format: "%d:%02d:%02d", hours, minutes, secs)
         }
         return String(format: "%02d:%02d", minutes, secs)
+    }
+
+    /// Из примечаний релиза — простой текст для диалога и терминала: без разметки
+    /// Markdown и управляющих символов.
+    static func plainText(_ markdown: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        for scalar in markdown.unicodeScalars {
+            if scalar.value == 0x0A || scalar.properties.generalCategory != .control {
+                scalars.append(scalar)
+            }
+        }
+        return String(scalars)
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .components(separatedBy: "\n")
+            .map { $0.replacingOccurrences(of: #"^\s*#+\s*"#, with: "", options: .regularExpression) }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func truncated(_ text: String, maxLength: Int) -> String {
+        text.count <= maxLength ? text : String(text.prefix(maxLength)) + "…"
     }
 }
 

@@ -1,10 +1,13 @@
 # Сборка Espresso.app на GitHub Actions.
 #
 # - push в main / pull_request / запуск вручную — сборка и артефакт dist/*.zip.
-# - push тега v* — то же самое + публикация GitHub Release с zip и sha256.
+# - push тега v* — то же самое + подпись автора и GitHub Release с zip, sha256 и sig.
 #
 # Версия берётся из project/Info.plist (CFBundleShortVersionString),
 # поэтому тег релиза должен совпадать с ней: v1.5 → «1.5».
+#
+# Права по умолчанию не выдаются — каждая джоба объявляет своё. Actions закреплены
+# по коммиту: тег vN может быть переведён на любой коммит.
 
 name: Build
 
@@ -15,17 +18,18 @@ on:
   pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   build:
     name: Build (macOS arm64)
     runs-on: macos-latest
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.ver.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Toolchain
         run: |
@@ -43,13 +47,24 @@ jobs:
           echo "Версия: ${VERSION}"
 
       - name: SHA256 checksum
+        # Явно именованный архив: в dist должен быть ровно один, но маска не должна
+        # решать, какая строка попадёт в подпись первой.
         run: |
           cd dist
-          shasum -a 256 Espresso-*.zip > "Espresso-${{ steps.ver.outputs.version }}.sha256"
-          cat *.sha256
+          shasum -a 256 "Espresso-${{ steps.ver.outputs.version }}.zip" > "Espresso-${{ steps.ver.outputs.version }}.sha256"
+          cat "Espresso-${{ steps.ver.outputs.version }}.sha256"
+
+      - name: Code hash
+        # cdhash главного бинарника уходит в подпись: по нему приложение проверяет,
+        # что в архиве — код автора, а не подмена.
+        run: |
+          CDHASH="$(/usr/bin/codesign -dvvv project/Espresso.app/Contents/MacOS/Espresso 2>&1 | /usr/bin/awk -F= '/^CDHash=/{print $2}')"
+          [ -n "${CDHASH}" ] || { echo "cdhash не получен" >&2; exit 1; }
+          echo "${CDHASH}" > "dist/Espresso-${{ steps.ver.outputs.version }}.cdhash"
+          echo "cdhash: ${CDHASH}"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: Espresso-${{ steps.ver.outputs.version }}
           path: dist/*
@@ -59,16 +74,37 @@ jobs:
     name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
-    runs-on: ubuntu-latest
+    # macOS: скрипт подписи — на Swift, gh предустановлен.
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    # Ключ подписи доступен только этой джобе. В настройках окружения release можно
+    # включить обязательное подтверждение перед запуском.
+    environment: release
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: project/scripts
+
       - name: Download artifact
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: Espresso-${{ needs.build.outputs.version }}
           path: dist
 
-      # Без checkout: репозиторий для gh задаётся явно через GH_REPO,
-      # иначе gh ищет git-контекст и падает с «not a git repository».
+      - name: Sign checksum
+        # Подписаны SHA-256 архива и cdhash главного бинарника (scripts/release-sign.swift).
+        # Без секрета RELEASE_SIGNING_KEY джоба падает — релиз без подписи не публикуется.
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          DIGEST="$(/usr/bin/awk 'NR == 1 { print $1 }' "dist/Espresso-${VERSION}.sha256")"
+          swift project/scripts/release-sign.swift sign "${DIGEST}" "$(cat "dist/Espresso-${VERSION}.cdhash")" > "dist/Espresso-${VERSION}.sig"
+          /bin/rm "dist/Espresso-${VERSION}.cdhash"
+          cat "dist/Espresso-${VERSION}.sig"
+
+      # Репозиторий для gh задаётся явно через GH_REPO, иначе gh ищет git-контекст.
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
